@@ -240,6 +240,13 @@ fetch_source() {
       git -C "$SRC" fetch -q --depth 1 "$KERNEL_SOURCE" "$KERNEL_REF" && git -C "$SRC" checkout -q FETCH_HEAD \
         || die "could not fetch $KERNEL_REF from $KERNEL_SOURCE"
     fi
+
+    if [[ -f "$SRC/.gitmodules" ]]; then
+      git -C "$SRC" submodule sync -q --recursive 2>/dev/null || true
+      git -C "$SRC" submodule update -q --init --recursive --depth 1 \
+        || warn "could not fetch every submodule of $KERNEL_SOURCE; the build may stop on a missing driver folder."
+    fi
+
   fi
   if [[ -n "$KERNEL_DIR" ]]; then
     KSRC="$SRC/$KERNEL_DIR"
