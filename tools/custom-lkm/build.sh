@@ -52,6 +52,7 @@ load_settings() {
   DEFCONFIG=${IN_DEFCONFIG:-$(cval DEFCONFIG)}
   MAKE_ARGS=${IN_MAKE_ARGS:-$(cval MAKE_ARGS)}
   TOOLCHAIN=${IN_TOOLCHAIN:-$(cval TOOLCHAIN)}; TOOLCHAIN=${TOOLCHAIN:-auto}
+  SIGN_KEY_URL=${IN_SIGN_KEY_URL:-$(cval SIGN_KEY_URL)}
 }
 
 # What the phone's kernel was compiled with, from /proc/version:
@@ -66,9 +67,10 @@ pick_toolchain() {
     auto)   if [[ $CC_FAMILY == clang ]]; then TOOLCHAIN_ID=${CLANG_REV:+aosp-clang-$CLANG_REV}; TOOLCHAIN_ID=${TOOLCHAIN_ID:-system-clang}
             else TOOLCHAIN_ID=aosp-gcc-4.9; fi ;;
     system|system-clang) CC_FAMILY=clang; TOOLCHAIN_ID=system-clang ;;
+    system-clang-[0-9]*) CC_FAMILY=clang; SYSTEM_CLANG_VER=${TOOLCHAIN##*-}; TOOLCHAIN_ID=system-clang-$SYSTEM_CLANG_VER ;;
     gcc|system-gcc)      CC_FAMILY=gcc;   TOOLCHAIN_ID=system-gcc ;;
     clang-r*|r*)         CC_FAMILY=clang; CLANG_REV=r${TOOLCHAIN#*r}; TOOLCHAIN_ID=aosp-clang-$CLANG_REV ;;
-    *) die "TOOLCHAIN must be auto, system-clang, system-gcc or clang-rNNNNNN (got '$TOOLCHAIN')" ;;
+    *) die "TOOLCHAIN must be auto, system-clang, system-clang-NN, system-gcc or clang-rNNNNNN (got '$TOOLCHAIN')" ;;
   esac
 }
 
@@ -154,7 +156,12 @@ get_aosp_gcc() {
 
 system_clang_dir() {
   local v
-  for v in 20 19 18 17 16 15 14; do [[ -x /usr/lib/llvm-$v/bin/clang ]] && { echo "/usr/lib/llvm-$v"; return 0; }; done
+  # system-clang-NN: that exact version
+  if [[ -n "${SYSTEM_CLANG_VER:-}" ]]; then
+    [[ -x /usr/lib/llvm-$SYSTEM_CLANG_VER/bin/clang ]] && { echo "/usr/lib/llvm-$SYSTEM_CLANG_VER"; return 0; }
+    return 1
+  fi
+  for v in 20 19 18 17 16 15 14 13; do [[ -x /usr/lib/llvm-$v/bin/clang ]] && { echo "/usr/lib/llvm-$v"; return 0; }; done
   command -v clang >/dev/null && { dirname "$(dirname "$(command -v clang)")"; return 0; }
   return 1
 }
@@ -181,7 +188,7 @@ setup_toolchain() {
     if [[ $TOOLCHAIN_ID == aosp-clang-* ]]; then
       d=$(get_aosp_clang "$CLANG_REV") || { warn "AOSP clang $CLANG_REV could not be downloaded; using the runner's clang instead (fine for most kernels)."; d=""; }
     fi
-    if [[ -z "$d" ]]; then d=$(system_clang_dir) || die "no clang on this runner"; TOOLCHAIN_USED="system clang ($("$d/bin/clang" --version | head -n 1))"
+    if [[ -z "$d" ]]; then d=$(system_clang_dir) || die "no clang${SYSTEM_CLANG_VER:+ $SYSTEM_CLANG_VER} on this runner"; TOOLCHAIN_USED="system clang ($("$d/bin/clang" --version | head -n 1))"
     else TOOLCHAIN_USED="AOSP clang $CLANG_REV"; fi
     export PATH="$d/bin:$PATH"
     # GNU binutils for kernels that still assemble and link with them (most 4.x clang kernels)
@@ -240,13 +247,12 @@ fetch_source() {
       git -C "$SRC" fetch -q --depth 1 "$KERNEL_SOURCE" "$KERNEL_REF" && git -C "$SRC" checkout -q FETCH_HEAD \
         || die "could not fetch $KERNEL_REF from $KERNEL_SOURCE"
     fi
-
+    # drivers like fgetpriority and KernelSU are submodules of the kernel repo
     if [[ -f "$SRC/.gitmodules" ]]; then
       git -C "$SRC" submodule sync -q --recursive 2>/dev/null || true
       git -C "$SRC" submodule update -q --init --recursive --depth 1 \
         || warn "could not fetch every submodule of $KERNEL_SOURCE; the build may stop on a missing driver folder."
     fi
-
   fi
   if [[ -n "$KERNEL_DIR" ]]; then
     KSRC="$SRC/$KERNEL_DIR"
@@ -320,6 +326,36 @@ check_module() {
   fi
 }
 
+# Sign the module with the kernel's own key (certs/signing_key.pem from that kernel's build, it holds the key and
+# its certificate). Kernels with CONFIG_MODULE_SIG_FORCE=y refuse unsigned modules. The key comes from the
+# MODULE_SIGN_KEY secret or from SIGN_KEY_URL.
+sign_module() {
+  SIGNED=no
+  # no secret: take the key from the release of the kernel build (SIGN_KEY_URL in build.conf)
+  if [[ -z "${MODULE_SIGN_KEY:-}" && -n "${SIGN_KEY_URL:-}" ]]; then
+    MODULE_SIGN_KEY=$(curl -fsSL --retry 3 "$SIGN_KEY_URL") || die "could not download $SIGN_KEY_URL"
+  fi
+  if [[ -z "${MODULE_SIGN_KEY:-}" ]]; then
+    grep -q '^CONFIG_MODULE_SIG_FORCE=y' "$O/.config" 2>/dev/null &&
+      warn "the kernel only loads signed modules and MODULE_SIGN_KEY is not set, set SIGN_KEY_URL in build.conf, the module will be refused"
+    return 0
+  fi
+  local sf="$O/scripts/sign-file" hash dir
+  hash=$(sed -n 's/^CONFIG_MODULE_SIG_HASH="\(.*\)"/\1/p' "$O/.config" | head -n 1)
+  hash=${hash:-sha512}
+  if [[ ! -x "$sf" ]]; then
+    sf="$WORK/sign-file"
+    cc -w -o "$sf" "$KSRC/scripts/sign-file.c" -lcrypto || die "could not build sign-file"
+  fi
+  dir=$(mktemp -d "$WORK/sign.XXXXXX")
+  printf '%s\n' "$MODULE_SIGN_KEY" > "$dir/key.pem"
+  openssl x509 -in "$dir/key.pem" -outform DER -out "$dir/cert.x509" ||
+    { rm -rf "$dir"; die "MODULE_SIGN_KEY has no certificate, use the kernel's certs/signing_key.pem"; }
+  "$sf" "$hash" "$dir/key.pem" "$dir/cert.x509" "$MOD/rkpvb.ko" || { rm -rf "$dir"; die "sign-file failed"; }
+  rm -rf "$dir"
+  SIGNED="yes ($hash)"
+}
+
 write_output() {
   mkdir -p "$OUT"
   cp "$MOD/rkpvb.ko" "$OUT/rkpvb.ko"
@@ -329,6 +365,7 @@ write_output() {
     echo "source: $KERNEL_SOURCE${KERNEL_REF:+ @ $KERNEL_REF}${KERNEL_DIR:+ ($KERNEL_DIR)}, Linux $SRC_VER"
     echo "config: $CONFIG_FROM"
     echo "toolchain: $TOOLCHAIN_USED"
+    echo "signed: ${SIGNED:-no}"
     echo "module source: $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo '?')"
     if ((${#WARNINGS[@]})); then echo "warnings:"; printf '  - %s\n' "${WARNINGS[@]}"; fi
   } > "$OUT/build-info.txt"
@@ -348,6 +385,7 @@ cmd_build() {
   build_config
   build_module
   check_module
+  sign_module
   write_output
 }
 

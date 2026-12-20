@@ -55,7 +55,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04   # clang-13 is in its apt
     timeout-minutes: 90
     env:
       # inputs reach the script only as environment, never as part of a command line
@@ -79,7 +79,7 @@ jobs:
         run: |
           need=""
           for t in aarch64-linux-gnu-gcc:gcc-aarch64-linux-gnu aarch64-linux-gnu-as:binutils-aarch64-linux-gnu \
-                   bc:bc flex:flex bison:bison cpio:cpio unzip:unzip; do
+                   bc:bc flex:flex bison:bison cpio:cpio unzip:unzip clang-13:clang-13 ld.lld-13:lld-13 llvm-ar-13:llvm-13; do
             command -v "${t%%:*}" >/dev/null || need="$need ${t#*:}"
           done
           for p in libssl-dev libelf-dev; do dpkg -s "$p" >/dev/null 2>&1 || need="$need $p"; done
@@ -96,6 +96,8 @@ jobs:
 
       - name: Build rkpvb.ko
         if: steps.plan.outputs.READY == '1'
+        env:
+          MODULE_SIGN_KEY: ${{ secrets.MODULE_SIGN_KEY }}
         run: bash tools/custom-lkm/build.sh build
 
       - name: Summary
