@@ -1,0 +1,5 @@
+config RKPVB
+	tristate "RKPVB kernel module"
+	default m
+	help
+	  Build rkpvb (lkm/kernel) in-tree with the kernel.
